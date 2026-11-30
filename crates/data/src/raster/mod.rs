@@ -16,6 +16,7 @@ mod decoded;
 pub mod gdal;
 pub mod geotiff;
 mod image_grid;
+pub mod imd;
 mod lerc;
 mod lzw;
 mod mask;
@@ -97,6 +98,10 @@ pub fn max_samples() -> usize {
 }
 /// Largest ASCII grid file read (1 GiB).
 pub const MAX_ASCII_BYTES: u64 = 1 << 30;
+
+/// The value AComp (Vantor's atmospheric compensation) writes for 100% surface reflectance.
+pub const ACOMP_MAX: f64 = 10_000.0;
+
 /// File extensions read as rasters.
 pub const READ_EXTENSIONS: &[&str] = &["tif", "tiff", "asc", "png", "jpg", "jpeg"];
 
@@ -677,6 +682,12 @@ pub struct Raster {
     /// when this raster is exported; a raster made from it (clipped, reprojected) starts
     /// without.
     pub copyright: Option<String>,
+    /// The stored value that stands for 100% surface reflectance, when what came with the file
+    /// says its pixels are reflectance (a Maxar `.IMD` sidecar naming atmospheric compensation, or
+    /// a name that is AComp's output's):
+    /// what a default look and a comparison with other images scale by. A raster made from it
+    /// starts without.
+    pub reflectance_max: Option<f64>,
     transformer: Transformer,
     extent: Extent,
 }
@@ -854,6 +865,7 @@ impl Raster {
             rounded: Vec::new(),
             rounded_some: Vec::new(),
             copyright: None,
+            reflectance_max: None,
             transformer,
             extent: Extent::EMPTY,
         };
@@ -1154,6 +1166,48 @@ impl Raster {
         (c >= 0.0 && r >= 0.0 && c < self.width as f64 && r < self.height as f64).then_some((c as i64, r as i64))
     }
 
+    /// Applies what a Maxar `.IMD` sidecar says of the pixels: 0 is no data when the file gives
+    /// no value of its own (its statistics counted again without it), and compensated reflectance
+    /// has its scale kept ([`Raster::reflectance_max`]). Each is said: taken from the sidecar, not
+    /// from the file.
+    pub fn apply_imd(&mut self, imd: &imd::Imd) {
+        // Maxar fills what an image doesn't cover (the collar round an orthorectified scene) with
+        // 0 and doesn't flag it: taken as no data when the file gives none, so it isn't drawn or
+        // counted, and said.
+        if self.nodata.is_none() && imd.satellite.is_some() {
+            let bands = (1..=self.bands.len()).map(|band| pam::PamBand { band, nodata: Some(0.0), ..Default::default() }).collect();
+            self.apply_pam(&pam::Pam { bands, lost: Vec::new() }, "its .IMD sidecar");
+            self.lost.push("its .IMD sidecar: the file gives no no-data value: 0 is taken as no data (a Maxar image's background)".into());
+        }
+        let Some(max) = imd.reflectance_max() else { return };
+        self.reflectance_max = Some(max);
+        let from = imd.satellite.as_deref().map(|s| format!(" from {s}")).unwrap_or_default();
+        self.lost.push(format!(
+            "its .IMD sidecar: atmospherically compensated (ACOMP) reflectance{from}: {max} is taken as 100% reflectance (2¹⁴ for WorldView Legion, 2¹¹ for other satellites)"
+        ));
+    }
+
+    /// Takes the pixels as compensated reflectance on AComp's own scale when the file is named as
+    /// its output (`…_ACOMP.TIF`) and nothing beside it gave a scale: AComp writes whole numbers
+    /// from 0 to 10,000, and its `.imd` doesn't name the compensation. Only whole-number pixels
+    /// that fit that scale are taken so, and it is said.
+    pub fn apply_acomp_name(&mut self, file_name: &str) {
+        let counted = || self.bands.iter().filter(|b| b.stats.count > 0);
+        let fits = counted().next().is_some() && counted().all(|b| b.stats.min >= 0.0 && b.stats.max > 255.0 && b.stats.max <= ACOMP_MAX);
+        if self.reflectance_max.is_some()
+            || self.data_type.starts_with("Float")
+            || !fits
+            || !file_name.to_ascii_lowercase().contains("acomp")
+        {
+            return;
+        }
+        self.reflectance_max = Some(ACOMP_MAX);
+        self.lost.push(
+            "its name says atmospherically compensated (ACOMP) reflectance and its values fit AComp's scale: 10000 is taken as 100% reflectance"
+                .into(),
+        );
+    }
+
     /// A column off a geographic grid moved round by whole turns of 360° onto it, when that
     /// lands on it: a grid stored from 0 to 360° has the place at -100° at its 260° column.
     /// Any other column is returned as it is.
@@ -1272,6 +1326,17 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     }
     if let Some(p) = &pam {
         r.apply_pam(p, pam::SIDECAR);
+    }
+    // A Maxar image's `.IMD`: whether its pixels are compensated reflectance, and on what scale.
+    if matches!(ext.as_str(), "tif" | "tiff")
+        && let Some(imd) = imd::read(path)
+    {
+        r.apply_imd(&imd);
+    }
+    if matches!(ext.as_str(), "tif" | "tiff")
+        && let Some(name) = path.file_stem().and_then(|n| n.to_str())
+    {
+        r.apply_acomp_name(name);
     }
     if world && matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
         r = apply_world_file(path, r);
@@ -2257,6 +2322,62 @@ pub(crate) mod tests {
         let s = &ov.bands[0].stats;
         assert_eq!((s.min, s.max, s.mean, s.std_dev, s.count), (-50.0, 900.0, 300.0, 40.0, 11));
         assert_eq!(s.histogram.iter().sum::<u64>(), 11);
+    }
+
+    /// A Maxar image's `.IMD`: 0 becomes no data when the file gives none (its statistics counted
+    /// again without it), compensated reflectance keeps its scale, and both are said. A file's
+    /// own no-data value stays, and a sidecar naming no satellite changes nothing.
+    #[test]
+    fn a_maxar_sidecar_gives_zero_as_no_data_and_the_reflectance_scale() {
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let image = |nodata: Option<f64>| {
+            let data = vec![0.0, 0.0, 300.0, 400.0, 0.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0, 1200.0];
+            Raster::new("scene", 4, 3, vec![data.clone(), data], gt, Crs::LonLat, nodata, ColorHint::Gray, "UInt16").unwrap()
+        };
+        let legion = imd::Imd { acomp: true, satellite: Some("LG03".into()) };
+        let mut r = image(None);
+        assert_eq!((r.bands[0].stats.count, r.bands[0].stats.min), (12, 0.0), "the background counts until it is no data");
+        r.apply_imd(&legion);
+        assert_eq!((r.nodata, r.reflectance_max), (Some(0.0), Some(16384.0)));
+        assert_eq!((r.bands[0].stats.count, r.bands[0].stats.min, r.bands[1].stats.count), (9, 300.0, 9));
+        assert_eq!(r.value(0, 0, 0), None);
+        assert_eq!(r.lost.len(), 2, "{:?}", r.lost);
+        assert!(r.lost[0].contains("0 is taken as no data") && r.lost[1].contains("16384 is taken as 100% reflectance"), "{:?}", r.lost);
+        // The file's own no-data value stays, and nothing is said of it.
+        let mut own = image(Some(700.0));
+        own.apply_imd(&imd::Imd { acomp: false, satellite: Some("WV03".into()) });
+        assert_eq!((own.nodata, own.reflectance_max, own.lost.len()), (Some(700.0), None, 0));
+        // Not a Maxar sidecar (no satellite): as it was.
+        let mut other = image(None);
+        other.apply_imd(&imd::Imd::default());
+        assert_eq!((other.nodata, other.bands[0].stats.count, other.lost.len()), (None, 12, 0));
+    }
+
+    /// AComp's own output says ACOMP only in its name, on a scale of 10,000.
+    #[test]
+    fn a_file_named_as_acomps_output_is_reflectance_to_ten_thousand() {
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let image = |top: f32, data_type: &str| {
+            let data = vec![435.0, 900.0, 1954.0, top];
+            Raster::new("scene", 2, 2, vec![data.clone(), data], gt, Crs::LonLat, Some(0.0), ColorHint::Gray, data_type).unwrap()
+        };
+        let mut r = image(10000.0, "UInt16");
+        r.apply_acomp_name("1040010093358600_ms_ACOMP");
+        assert_eq!(r.reflectance_max, Some(10000.0));
+        assert!(r.lost.len() == 1 && r.lost[0].contains("10000 is taken as 100% reflectance"), "{:?}", r.lost);
+        // A scale something beside the file gave stays.
+        let mut told = image(10000.0, "UInt16");
+        told.reflectance_max = Some(2048.0);
+        told.apply_acomp_name("scene_ACOMP");
+        assert_eq!((told.reflectance_max, told.lost.len()), (Some(2048.0), 0));
+        // Another name, values past the scale and fractions say nothing.
+        for (name, top, data_type) in
+            [("1040010093358600_ms", 10000.0, "UInt16"), ("x_ACOMP", 10001.0, "UInt16"), ("x_ACOMP", 9000.0, "Float32")]
+        {
+            let mut other = image(top, data_type);
+            other.apply_acomp_name(name);
+            assert_eq!((other.reflectance_max, other.lost.len()), (None, 0), "{name} {top} {data_type}");
+        }
     }
 
     #[test]

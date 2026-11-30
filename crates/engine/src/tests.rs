@@ -28092,18 +28092,20 @@ fn unnamed_cloud_optimised_geotiffs_are_read_in_place() {
 /// A cloud-optimised GeoTIFF read in place is a raster layer like a file's: its first look is what
 /// its PhotometricInterpretation says (RGB in colour, a palette by its table, grey (MinIsBlack, as
 /// most remote sensing images are) as its first band, but three grey bands as red, green and
-/// blue), every band there for the raster commands and the Symbology pane to combine and stretch.
+/// blue, and eight as bands 5, 3 and 2: the WorldView layout's natural colour), every band there
+/// for the raster commands and the Symbology pane to combine and stretch.
 #[test]
 fn cog_layers_are_rasters_styled_as_their_photometric_interpretation_says() {
     use rustgis_data::raster::cog::{Example, example_with};
     use rustgis_map::raster::{RasterRenderer, Stretch};
     let e = Example { size: 512, tile: 256, ..Example::default() };
     let rgb = RasterRenderer::Rgb { red: 0, green: 1, blue: 2 };
-    let cases: [(&str, Example, usize, Option<RasterRenderer>); 7] = [
+    let cases: [(&str, Example, usize, Option<RasterRenderer>); 8] = [
         ("Pan", Example { bands: 1, ..e }, 1, None),
         ("PanAlpha", Example { bands: 2, alpha: true, ..e }, 2, None),
         ("Grey3", Example { bands: 3, ..e }, 3, Some(rgb.clone())),
-        ("Multispectral", Example { bands: 8, ..e }, 8, None),
+        ("Multispectral6", Example { bands: 6, ..e }, 6, None),
+        ("Multispectral", Example { bands: 8, ..e }, 8, Some(RasterRenderer::Rgb { red: 4, green: 2, blue: 1 })),
         ("Rgb", Example { bands: 3, photometric: 2, ..e }, 3, Some(rgb.clone())),
         ("Rgbn", Example { bands: 4, photometric: 2, ..e }, 4, Some(rgb.clone())),
         ("RgbaNir", Example { bands: 5, photometric: 2, alpha: true, planar: true, ..e }, 5, Some(rgb.clone())),

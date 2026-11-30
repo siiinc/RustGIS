@@ -1536,6 +1536,25 @@ pub struct RasterDefaults {
     pub resampling: Resampling,
 }
 
+/// The share of full reflectance a reflectance image is drawn up to by default: most of the
+/// ground reflects less than a fifth of the light in the visible bands.
+pub const REFLECTANCE_SHOWN: f64 = 0.2;
+
+/// The value that stands for 100% reflectance in `r`, when its pixels are surface reflectance:
+/// what came with the file says so ([`Raster::reflectance_max`]), or it looks like reflectance
+/// stored as fractions (three bands or more of floats, none below 0 and all but the brightest
+/// hundredth of each band's pixels at most 1), which gives 1.
+pub fn reflectance_max(r: &Raster) -> Option<f64> {
+    if r.reflectance_max.is_some() {
+        return r.reflectance_max.filter(|m| m.is_finite() && *m > 0.0);
+    }
+    let fractions = r.data_type.starts_with("Float")
+        && r.band_count() >= 3
+        && r.bands.iter().any(|b| b.stats.count > 0)
+        && r.bands.iter().filter(|b| b.stats.count > 0).all(|b| b.stats.min >= 0.0 && b.stats.max > 0.0 && b.stats.percentile(99.0) <= 1.0);
+    fractions.then_some(1.0)
+}
+
 impl Default for RasterDefaults {
     fn default() -> Self {
         RasterDefaults { ramp: Ramp::gray(), invert: false, stretch: Stretch::default(), resampling: Resampling::Nearest }
@@ -1778,10 +1797,17 @@ impl RasterStyle {
 
     /// The default look, with `d` for a single band of continuous values in place of the grey
     /// stretch.
+    ///
+    /// An image of eight bands is the WorldView layout (coastal, blue, green, yellow, red, red
+    /// edge, and near infrared twice or red edge twice and near infrared): its natural colour is
+    /// bands 5, 3 and 2, whatever the file says of its first three. Surface reflectance
+    /// ([`reflectance_max`]) is drawn from 0 to [`REFLECTANCE_SHOWN`] of its scale, the range most
+    /// of the ground falls in, rather than by the image's own statistics, so images compare.
     pub fn default_with(r: &Raster, d: &RasterDefaults) -> RasterStyle {
         let byte_rgb = r.data_type == "UInt8";
         let (renderer, stretch) = match &r.color {
             ColorHint::Palette(_) => (RasterRenderer::Colormap, Stretch::None),
+            _ if r.band_count() == 8 => (RasterRenderer::Rgb { red: 4, green: 2, blue: 1 }, Stretch::default()),
             ColorHint::Rgb { .. } if r.band_count() >= 3 => {
                 (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, if byte_rgb { Stretch::None } else { Stretch::default() })
             }
@@ -1792,6 +1818,17 @@ impl RasterStyle {
             },
         };
         let continuous = matches!(renderer, RasterRenderer::Stretch { .. });
+        let reflectance = reflectance_max(r);
+        let stretch = match (&renderer, reflectance) {
+            (RasterRenderer::Rgb { .. } | RasterRenderer::Stretch { .. }, Some(max)) => Stretch::custom(0.0, max * REFLECTANCE_SHOWN),
+            _ => stretch,
+        };
+        // Satellite imagery (eight bands, reflectance) that flags no no-data value: its
+        // background of 0 is hidden by a mask (Style › Masking shows and removes it), so the
+        // collar round a scene isn't drawn black or counted in its stretch.
+        let imagery = !matches!(r.color, ColorHint::Palette(_)) && (r.band_count() == 8 || reflectance.is_some());
+        let mask =
+            if imagery && r.nodata.is_none() { RasterMask { values: vec![0.0], ..RasterMask::default() } } else { RasterMask::default() };
         RasterStyle {
             renderer,
             stretch,
@@ -1801,7 +1838,7 @@ impl RasterStyle {
             contrast: 0.0,
             gamma: 1.0,
             rotation: 0.0,
-            mask: RasterMask::default(),
+            mask,
         }
     }
 
@@ -2776,6 +2813,80 @@ mod tests {
     fn a_look_asking_for_the_band_past_the_last_usize_is_said() {
         let lost = RasterStyle::look_lost(&dem(), &AddressLook { bands: vec![usize::MAX], range: None }).unwrap();
         assert!(lost.contains(&format!("band(s) {} (from 1)", usize::MAX)), "{lost}");
+    }
+
+    /// An image of `bands` bands of `data_type`, band b's 16 pixels running from `lo` to `hi`.
+    fn image(bands: usize, data_type: &str, lo: f32, hi: f32, color: rustgis_data::raster::ColorHint) -> Raster {
+        use rustgis_data::raster::{Crs, GeoTransform};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let data = (0..bands).map(|_| (0..16).map(|i| lo + (hi - lo) * i as f32 / 15.0).collect()).collect();
+        Raster::new("image", 4, 4, data, gt, Crs::LonLat, None, color, data_type).unwrap()
+    }
+
+    /// Eight bands open as bands 5, 3 and 2 (red, green and blue of the WorldView layout),
+    /// whatever the file says of its first three; other counts as before.
+    #[test]
+    fn eight_bands_open_as_bands_5_3_2() {
+        use rustgis_data::raster::ColorHint;
+        for color in [ColorHint::Gray, ColorHint::Rgb { alpha: false }] {
+            let s = RasterStyle::default_for(&image(8, "UInt16", 0.0, 900.0, color));
+            assert_eq!(s.renderer, RasterRenderer::Rgb { red: 4, green: 2, blue: 1 });
+            assert_eq!(s.stretch, Stretch::default(), "counts: stretched by their own statistics");
+        }
+        let four = RasterStyle::default_for(&image(4, "UInt16", 0.0, 900.0, ColorHint::Rgb { alpha: false }));
+        assert_eq!(four.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+        assert_ne!(
+            RasterStyle::default_for(&image(7, "UInt16", 0.0, 900.0, ColorHint::Gray)).renderer.code(),
+            "rgb",
+            "seven aren't combined"
+        );
+    }
+
+    /// Surface reflectance is drawn from 0 to 20% of its scale: the scale that came with the file
+    /// (14-bit, 11-bit), or 1 for fractions that look like reflectance. What doesn't look like it
+    /// keeps the stretch by its own statistics.
+    #[test]
+    fn reflectance_is_drawn_to_a_fifth_of_its_scale() {
+        use rustgis_data::raster::ColorHint;
+        let gray = || ColorHint::Gray;
+        // What came with the file says so: Legion's 14 bits, another satellite's 11.
+        for (max, top) in [(16384.0, 3276.8), (2048.0, 409.6)] {
+            let mut r = image(8, "UInt16", 0.0, 9000.0, gray());
+            r.reflectance_max = Some(max);
+            assert_eq!(reflectance_max(&r), Some(max));
+            let s = RasterStyle::default_for(&r);
+            assert_eq!((s.renderer, s.stretch), (RasterRenderer::Rgb { red: 4, green: 2, blue: 1 }, Stretch::custom(0.0, top)));
+        }
+        // Fractions from 0 to 1 in three bands or more.
+        let fractions = image(4, "Float32", 0.0, 0.6, ColorHint::Rgb { alpha: false });
+        assert_eq!(reflectance_max(&fractions), Some(1.0));
+        assert_eq!(RasterStyle::default_for(&fractions).stretch, Stretch::custom(0.0, 0.2));
+        assert_eq!(RasterStyle::default_for(&image(8, "Float32", 0.0, 0.9, gray())).stretch, Stretch::custom(0.0, 0.2));
+        // Not reflectance: floats past 1, floats below 0, whole numbers, one band or two, no pixels.
+        for other in [
+            image(3, "Float32", 0.0, 40.0, gray()),
+            image(3, "Float32", -1.0, 1.0, gray()),
+            image(3, "UInt16", 0.0, 1.0, gray()),
+            image(1, "Float32", 0.0, 1.0, gray()),
+            image(2, "Float32", 0.0, 1.0, gray()),
+            image(3, "Float32", f32::NAN, f32::NAN, gray()),
+        ] {
+            assert_eq!(reflectance_max(&other), None, "{} bands of {}", other.band_count(), other.data_type);
+            assert!(!matches!(RasterStyle::default_for(&other).stretch, Stretch::Custom { .. }));
+        }
+        // Imagery that flags no no-data value hides its background of 0; one that flags its own,
+        // and what isn't imagery, hide nothing.
+        let zero = RasterMask { values: vec![0.0], ..RasterMask::default() };
+        assert_eq!(RasterStyle::default_for(&fractions).mask, zero);
+        assert_eq!(RasterStyle::default_for(&image(8, "UInt16", 0.0, 900.0, gray())).mask, zero);
+        let mut flagged = image(8, "UInt16", 0.0, 900.0, gray());
+        flagged.nodata = Some(0.0);
+        assert!(RasterStyle::default_for(&flagged).mask.is_empty());
+        assert!(RasterStyle::default_for(&image(3, "UInt16", 0.0, 900.0, gray())).mask.is_empty());
+        // A scale that isn't one is passed over.
+        let mut odd = image(3, "UInt16", 0.0, 900.0, gray());
+        odd.reflectance_max = Some(f64::NAN);
+        assert_eq!(reflectance_max(&odd), None);
     }
 
     #[test]

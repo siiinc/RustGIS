@@ -165,7 +165,29 @@ Its first look is what the file's PhotometricInterpretation tag says:
 - **Grey (MinIsBlack, as most remote sensing images are):** the first band stretched in grey, or
   three bands as red, green and blue. An alpha band is shown with it.
 
-In an image with more bands (an 8-band multispectral image, say) you pick the combination in the
+Two kinds of image open differently, whatever that tag says:
+
+- **Eight bands** open as bands 5, 3 and 2 for red, green and blue: natural colour in the
+  WorldView layout (coastal, blue, green, yellow, red, then red edge and near infrared). Another
+  eight-band layout needs its own combination (Style › Band Combination).
+- **Surface reflectance** is drawn from 0 to 20% of full reflectance (a Custom Min/Max stretch),
+  not by the image's own statistics, so images compare. It is taken as reflectance when a Maxar
+  `.IMD` file beside a GeoTIFF says `radiometricEnhancement = "ACOMP"`, with 16,384 (2¹⁴) as 100%
+  from a WorldView Legion satellite (`satId` beginning `LG`) and 2,048 (2¹¹) from any other, and
+  the layer says which was taken; or when a GeoTIFF with no such file is named as AComp's own
+  output (`ACOMP` in its name) and holds whole numbers from 0 to 10,000, with 10,000 as 100%; or
+  when it has three or more bands of floating-point values that
+  look like fractions (none below 0, and all but the brightest hundredth of each band at most 1),
+  with 1 as 100%. Spectral Analysis starts its **Scale each raster to 0–1** maximum from the same
+  value. Change the stretch under Style › Stretch Type as for any raster.
+
+The background of such imagery isn't drawn or counted either. A GeoTIFF with a Maxar `.IMD` beside
+it and no no-data value of its own has 0 taken as no data, as its collar is filled with 0: its
+statistics and histograms leave it out, and the layer says so. Other imagery of these two kinds
+that flags no no-data value has its 0 hidden by a mask instead (Style › Masking shows it and takes
+it off). A real pixel that is 0 in a band isn't drawn in that band either.
+
+In an image with more bands (a 6-band multispectral image, say) you pick the combination in the
 Symbology pane, as for any raster. GeoTIFF files follow the same rule and have every band too (an
 RGB and near-infrared file has four), and so do other rasters without colours of their own (Zarr
 stores, files read through GDAL): four or more bands open as the first in grey, where any three
