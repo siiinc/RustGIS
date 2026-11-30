@@ -2995,6 +2995,9 @@ mod native {
                 carried_login |= login.is_some();
                 let sending = if ceiling == Reach::Public { public } else { agent };
                 let mut req = sending.head(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
+                if let Some(browser) = crate::vantor::user_agent(&at) {
+                    req = req.header("User-Agent", browser);
+                }
                 if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
                     req = req.header(name.as_str(), value.as_str());
                 }
@@ -3290,7 +3293,7 @@ mod native {
         resp.headers().get("content-length")?.to_str().ok()?.trim().parse().ok()
     }
 
-    /// The User-Agent every request goes with.
+    /// The User-Agent a request goes with, but one to a Transform API ([`crate::vantor::user_agent`]).
     const USER_AGENT: &str = concat!("RustGIS/", env!("CARGO_PKG_VERSION"), " (+https://rustgis.app)");
 
     /// A request that never got an answer: what kind of failure, for the user (#509).
@@ -3314,8 +3317,9 @@ mod native {
         resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
     }
 
-    /// An answer with an error status (#509): its kept headers and the start of its body.
-    fn refused(resp: &mut ureq::http::Response<ureq::Body>) -> Failure {
+    /// An answer with an error status (#509): its kept headers and the start of its body, and the
+    /// User-Agent its request went as.
+    fn refused(resp: &mut ureq::http::Response<ureq::Body>, sent_as: &str) -> Failure {
         use std::io::Read;
         let headers: Vec<(String, String)> = resp
             .headers()
@@ -3325,7 +3329,7 @@ mod native {
             .collect();
         let mut body = Vec::new();
         let _ = resp.body_mut().as_reader().take(crate::failure::MAX_BODY).read_to_end(&mut body);
-        Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(USER_AGENT)
+        Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(sent_as)
     }
 
     /// [`get`], telling what is known of a failure.
@@ -3465,6 +3469,10 @@ mod native {
                 carried_login |= login.is_some();
                 let sending = if ceiling == Reach::Public && initial != Reach::Public { public } else { agent };
                 let mut req = sending.get(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
+                let sent_as = crate::vantor::user_agent(&at).unwrap_or(USER_AGENT);
+                if sent_as != USER_AGENT {
+                    req = req.header("User-Agent", sent_as);
+                }
                 if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
                     req = req.header(name.as_str(), value.as_str());
                 }
@@ -3538,7 +3546,7 @@ mod native {
                     // A signed request or any hop carrying a login makes the refusal status-only:
                     // a server may echo credentials even after a cross-origin redirect or revocation.
                     return Err(if detail && !prepared.signed && !carried_login {
-                        refused(&mut resp)
+                        refused(&mut resp, sent_as)
                     } else {
                         Failure::without_answer(
                             "",
@@ -6072,6 +6080,32 @@ Connection: close
         for unknown in ["bytes 0-0/*", "bytes 0-0/0", "bytes 0-0", "bytes 0-0/-5", ""] {
             assert_eq!(native::content_range_total(unknown), None, "{unknown}");
         }
+    }
+
+    /// Vantor's gateway sends a Transform request to the deployment's own imagery only when its
+    /// User-Agent reads as a browser's; every other request goes as RustGIS alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_transform_request_goes_as_a_browser_naming_rustgis() {
+        let _turn = turn();
+        let ok = || b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+        let refused = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec();
+        let (base, asked) = serve_recorded(vec![ok(), ok(), refused]);
+        let agent = native::agent();
+        let sent_as = |request: String| {
+            let line = request.lines().find(|l| l.to_ascii_lowercase().starts_with("user-agent:")).unwrap_or_default();
+            line.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default()
+        };
+        let transform = format!("{base}/v1/ipe/ortho/geotiff?function=ortho");
+        assert_eq!(native::get(&agent, &transform, &[]).unwrap(), b"ok");
+        let browser = sent_as(asked.recv().unwrap());
+        assert!(browser.starts_with("Mozilla/5.0 (compatible; RustGIS/") && browser.ends_with("+https://rustgis.app)"), "{browser}");
+        assert_eq!(native::get(&agent, &format!("{base}/tiles/0/0/0.png"), &[]).unwrap(), b"ok");
+        let plain = sent_as(asked.recv().unwrap());
+        assert!(plain.starts_with("RustGIS/"), "{plain}");
+        // A refusal says what the request went as.
+        let f = native::get_detailed(&agent, &transform).unwrap_err();
+        assert_eq!(f.user_agent(), Some(browser.as_str()));
     }
 
     /// A refused request keeps who refused it (#509); the plain error reads as it always has.

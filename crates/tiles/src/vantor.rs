@@ -175,6 +175,21 @@ pub const RASTER_ANALYTICS: Service = Service {
 /// The services, the Transform API first.
 pub const SERVICES: &[Service] = &[TRANSFORM, RASTER_ANALYTICS];
 
+/// The User-Agent a Transform request goes with. Vantor's gateway sends a request for an image,
+/// its tiles or its metadata to the deployment's own imagery only when its User-Agent reads as a
+/// browser's (`Mozilla/…`); any other is answered from the production archive, whichever
+/// deployment was asked. It still names RustGIS.
+pub const USER_AGENT: &str = concat!("Mozilla/5.0 (compatible; RustGIS/", env!("CARGO_PKG_VERSION"), "; +https://rustgis.app)");
+
+/// [`USER_AGENT`] when `url` is a request to a Transform API (its path holds `/v1/ipe/`, as the
+/// gateway tells one), whatever host it is deployed at.
+pub fn user_agent(url: &str) -> Option<&'static str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = rest.find('/').and_then(|i| rest.get(i..)).unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    path.contains("/v1/ipe/").then_some(USER_AGENT)
+}
+
 /// The longest address of a service, and the longest value of a parameter.
 const MAX_ADDRESS: usize = 2048;
 const MAX_VALUE: usize = 512;
@@ -267,6 +282,22 @@ mod tests {
     fn pick(service: &str, script: &str, function: &str) -> (&'static Script, &'static Function) {
         let script = super::service(service).and_then(|s| s.script(script)).unwrap();
         (script, script.function(function).unwrap())
+    }
+
+    #[test]
+    fn a_transform_address_is_asked_for_as_a_browser() {
+        let values = [("collect_identifier", "B1500011013F0510"), ("crs", "EPSG:3857")];
+        let (script, function) = pick("transform", "ortho", "ortho");
+        for service in [TRANSFORM.address, "https://api.transform-dev.satcloud.us/v1/ipe", "http://127.0.0.1:8080/v1/ipe/"] {
+            let url = address(service, script, function, &values).unwrap();
+            assert!(user_agent(&url).is_some_and(|u| u.starts_with("Mozilla/5.0 ") && u.contains("RustGIS/")), "{url}");
+        }
+        let (script, function) = pick("rasterAnalytics", "ortho", "ortho");
+        let url = address(RASTER_ANALYTICS.address, script, function, &values).unwrap();
+        assert_eq!(user_agent(&url), None, "{url}");
+        for other in ["https://example.com/tiles/0/0/0.png", "https://example.com/?next=/v1/ipe/x", "https://v1/ipe", ""] {
+            assert_eq!(user_agent(other), None, "{other}");
+        }
     }
 
     #[test]
