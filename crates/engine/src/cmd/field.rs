@@ -1273,7 +1273,9 @@ mod tests {
         assert_eq!(value(&Session::new(project), "Sites", 0, "photos"), photo.display().to_string());
         assert_eq!(std::fs::read(photo).unwrap(), b"photo bytes");
 
-        #[cfg(unix)]
+        // A folder whose name isn't Unicode: macOS and iOS refuse to make one (APFS keeps names as
+        // UTF-8), so there is none to unpack into there.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
         {
             use std::os::unix::ffi::OsStrExt as _;
             let unpacked = temp.path().join(std::ffi::OsStr::from_bytes(b"non-utf8-\xff"));
