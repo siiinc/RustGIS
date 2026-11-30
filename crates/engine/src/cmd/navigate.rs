@@ -14,6 +14,10 @@ pub fn commands() -> Vec<C> {
         C::new("map.zoomFull", "Full Extent", "Home › Navigate", zoom_full).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         C::new("map.zoomIn", "Fixed Zoom In", "Home › Navigate", |s, _| zoom(s, 2.0)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+="),
         C::new("map.zoomOut", "Fixed Zoom Out", "Home › Navigate", |s, _| zoom(s, 0.5)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+-"),
+        C::new("map.zoomNative", "Zoom 1:1", "Home › Navigate", zoom_native).roles(&[]).effects(crate::policy::Effects::NONE)
+            .view()
+            .when(|s| if s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.data.is_some())) { None } else { Some("the map has no raster layer") })
+            .params(r#"{"layer"?: raster layer (default the active layer when it is a raster, else the topmost raster drawn), "screenScale"?: screen pixels per logical pixel (default 1; 2 on a high-density display, so an image pixel is a screen pixel there too)}"#),
         C::new("map.prevExtent", "Previous Extent", "Home › Navigate", |s, _| {
             if s.extent_back() { Ok(Value::Null) } else { Err("no previous extent".into()) }
         }).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -333,6 +337,44 @@ fn zoom(s: &mut Session, factor: f64) -> CmdResult {
     s.map_mut().camera.zoom_at(factor, w / 2.0, h / 2.0, w, h);
     s.record_extent();
     Ok(Value::Null)
+}
+
+/// Zooms about the centre of view so a pixel of a raster is a pixel of the screen (1:1): the
+/// file's own pixels, for a raster held as an overview. The raster is `layer`, else the active
+/// layer when it is a raster, else the topmost raster drawn. Its pixels are measured on the
+/// ground at the raster's centre, as [`rustgis_data::raster::Raster::cell_size_m`] gives them, so
+/// off it (a geographic grid far to its north or south) it is close to 1:1, not exact.
+fn zoom_native(s: &mut Session, p: &Value) -> CmdResult {
+    let screen = match f(p, "screenScale") {
+        None => 1.0,
+        Some(k) if k.is_finite() && (0.25..=8.0).contains(&k) => k,
+        Some(k) => return Err(format!("screenScale {k}: from 0.25 to 8")),
+    };
+    let map = s.map();
+    let raster_of = |l: &rustgis_map::Layer| l.raster.as_ref().and_then(|r| r.data.clone());
+    let (name, r) = if p.get("layer").is_some_and(|v| !v.is_null()) {
+        let l = map.layer(s.layer_id(p)?).ok_or("no such layer")?;
+        (l.name.clone(), raster_of(l).ok_or_else(|| format!("{} isn't a raster layer with pixels read", l.name))?)
+    } else {
+        let active = s.layer_id(p).ok().and_then(|id| map.layer(id)).and_then(|l| Some((l.name.clone(), raster_of(l)?)));
+        let scale = s.scale();
+        let drawn = || map.layers.iter().filter(|l| map.draws_at(l, scale)).find_map(|l| Some((l.name.clone(), raster_of(l)?)));
+        let any = || map.layers.iter().find_map(|l| Some((l.name.clone(), raster_of(l)?)));
+        active.or_else(drawn).or_else(any).ok_or("the map has no raster layer")?
+    };
+    // The file's pixels, where the layer holds an overview of them.
+    let (x, y) = r.cell_size_m();
+    let (kx, ky) = match r.overview {
+        Some((fw, fh)) if fw > 0 && fh > 0 => (f64::from(r.width) / f64::from(fw), f64::from(r.height) / f64::from(fh)),
+        _ => (1.0, 1.0),
+    };
+    let metres = (x * kx).min(y * ky);
+    if !(metres.is_finite() && metres > 0.0) || !r.georeferenced {
+        return Err(format!("{name}: its pixels have no size on the ground"));
+    }
+    s.map_mut().set_scale(metres / screen / rustgis_geom::PIXEL_M);
+    s.record_extent();
+    Ok(json!({"layer": name, "pixelMetres": metres, "scale": s.map().scale()}))
 }
 
 /// A place typed as the search box reads one: latitude, then longitude, in decimal degrees,

@@ -428,13 +428,27 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
             menu_item(ui, app, "bookmark_export", "Export Bookmarks…", "ui.saveItem", json!({"kind": "bookmarks"}));
         });
         col(ui, |ui| {
-            small(ui, app, "zoom_full", "Full Extent", "Zoom to the extent of all layers.", "map.zoomFull", Value::Null, false);
             small(ui, app, "zoom_in", "Zoom In", "Zoom in on the centre of the map.", "map.zoomIn", Value::Null, false);
             small(ui, app, "zoom_out", "Zoom Out", "Zoom out from the centre of the map.", "map.zoomOut", Value::Null, false);
+            // A pixel of the image to a pixel of this screen, whatever its density.
+            let screen = f64::from(ui.ctx().pixels_per_point());
+            small(
+                ui,
+                app,
+                "zoom_native",
+                "Zoom 1:1",
+                "Show a raster at its own resolution: one pixel of the image to one pixel of the screen. The selected raster, or the topmost one drawn.",
+                "map.zoomNative",
+                json!({"screenScale": screen}),
+                false,
+            );
         });
         col(ui, |ui| {
+            small(ui, app, "zoom_full", "Full Extent", "Zoom to the extent of all layers.", "map.zoomFull", Value::Null, false);
             small(ui, app, "prev_extent", "Previous", "Go back to the previous extent.", "map.prevExtent", Value::Null, false);
             small(ui, app, "next_extent", "Next", "Go forward to the next extent.", "map.nextExtent", Value::Null, false);
+        });
+        col(ui, |ui| {
             small(
                 ui,
                 app,

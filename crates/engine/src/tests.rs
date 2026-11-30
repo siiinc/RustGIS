@@ -50590,6 +50590,37 @@ fn spectral_reads_a_cogs_full_resolution_pixel() {
     assert!(s.run("raster.histogram", &json!({"layer": "Scene", "band": 4})).unwrap_err().contains("bands 1–3"));
 }
 
+/// Zoom 1:1 makes a raster's pixel a pixel of the screen: a logical pixel of the view covers the
+/// ground an image pixel does, half of it on a display of twice the density. The view stays
+/// centred where it was. Without a raster it is refused, as is a screen scale that isn't one.
+#[test]
+fn zoom_native_shows_a_raster_pixel_for_pixel() {
+    let mut s = Session::new(Project::default());
+    assert!(s.run("map.zoomNative", &json!({})).is_err(), "no raster to show");
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    s.run("layer.zoomTo", &json!({"layer": dem})).unwrap();
+    let centre = s.map().camera.center;
+    // The ground a logical pixel of the view covers, in metres.
+    let ground = |s: &Session| s.map().camera.res * s.map().ground_per_unit(s.map().camera.center);
+    let r = s.run("map.zoomNative", &json!({})).unwrap();
+    let metres = r["pixelMetres"].as_f64().unwrap();
+    assert_eq!(r["layer"], json!(dem));
+    assert!(metres > 0.0 && (ground(&s) / metres - 1.0).abs() < 1e-6, "{} m a view pixel, {metres} m an image pixel", ground(&s));
+    assert_eq!(s.map().camera.center, centre, "the view stays where it was");
+    // Twice the density: an image pixel is half a logical pixel.
+    s.run("map.zoomNative", &json!({"layer": dem, "screenScale": 2})).unwrap();
+    assert!((ground(&s) / metres - 0.5).abs() < 1e-6);
+    // Previous Extent goes back to the view before.
+    s.run("map.prevExtent", &json!({})).unwrap();
+    assert!((ground(&s) / metres - 1.0).abs() < 1e-6);
+    for (params, error) in [(json!({"screenScale": 0}), "from 0.25 to 8"), (json!({"screenScale": 1e9}), "from 0.25 to 8")] {
+        let e = s.run("map.zoomNative", &params).unwrap_err();
+        assert!(e.contains(error), "{e}");
+    }
+    assert!(s.run("map.zoomNative", &json!({"layer": "Nowhere"})).is_err());
+}
+
 /// A raster held whole: its histogram says nothing more, and a point is its own pixel.
 #[test]
 fn a_whole_rasters_histogram_and_point_say_nothing_more() {

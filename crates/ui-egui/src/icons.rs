@@ -284,6 +284,13 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
                 p.line(&[(10.0, 7.0), (10.0, 13.0)], 1.7, ink);
             }
         }
+        // "1:1": a stroke, two dots and a stroke.
+        "zoom_native" => {
+            p.line(&[(4.5, 7.5), (6.5, 6.0), (6.5, 18.0)], 1.7, ink);
+            p.circle(12.0, 9.5, 1.2, Some(ink), None);
+            p.circle(12.0, 15.5, 1.2, Some(ink), None);
+            p.line(&[(15.5, 7.5), (17.5, 6.0), (17.5, 18.0)], 1.7, ink);
+        }
         "zoom_box" => {
             p.dashed_rect(3.0, 3.0, 13.0, 11.0, ink);
             p.magnifier(15.0, 14.0, 4.5);

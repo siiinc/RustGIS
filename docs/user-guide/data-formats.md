@@ -187,6 +187,9 @@ statistics and histograms leave it out, and the layer says so. Other imagery of 
 that flags no no-data value has its 0 hidden by a mask instead (Style › Masking shows it and takes
 it off). A real pixel that is 0 in a band isn't drawn in that band either.
 
+**Home › Zoom 1:1** shows a raster at its own resolution, a pixel of the image to a pixel of the
+screen: the selected raster, or the topmost one drawn (`map.zoomNative`).
+
 In an image with more bands (a 6-band multispectral image, say) you pick the combination in the
 Symbology pane, as for any raster. GeoTIFF files follow the same rule and have every band too (an
 RGB and near-infrared file has four), and so do other rasters without colours of their own (Zarr
