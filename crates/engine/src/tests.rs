@@ -50542,6 +50542,68 @@ fn spectral_profiles_at_points_with_wavelengths() {
     }
 }
 
+/// One point on a cloud-optimised GeoTIFF read in place is its full-resolution pixel, not the
+/// overview's: the overview's value stands in, marked pending, until its tile has landed. Several
+/// points are read on the overview, and that is said; the histogram says it is the overview's.
+#[test]
+fn spectral_reads_a_cogs_full_resolution_pixel() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    let (base, _) = serve_ranges(example_with(&Example { size: 2048, tile: 256, bands: 3, ..Example::default() }));
+    let url = format!("{base}/scene.tif");
+    let mut s = Session::new(Project::default());
+    // Its overview is level 2, 512 pixels a side (three bands); the file 2048, one degree from 10°E 46°N.
+    s.run("layer.addUrl", &json!({"url": url, "name": "Scene"})).unwrap();
+    let (lon, lat) = (10.0 + 1001.5 / 2048.0, 46.0 - 901.5 / 2048.0);
+    let ask = |s: &mut Session| s.run("raster.spectral", &json!({"layer": "Scene", "lon": lon, "lat": lat})).unwrap();
+    let mark = s.notice_mark();
+    let mut v = ask(&mut s);
+    let start = std::time::Instant::now();
+    while v["pending"] == json!(true) && start.elapsed() < std::time::Duration::from_secs(20) {
+        assert_eq!((&v["fullResolution"], &v["overviewOf"]), (&json!(false), &json!([2048, 2048])), "{v}");
+        crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_millis(20));
+        v = ask(&mut s);
+    }
+    // Band b of the file's pixel (x, y) is (x + y + 10 b) % 256; the overview's here is (1000, 900).
+    assert_eq!(v["fullResolution"], json!(true), "{v}");
+    assert_eq!(v["pixel"], json!([1001, 901]));
+    assert_eq!(v["values"], json!([110.0, 120.0, 130.0]));
+    assert!(s.notices_since(mark).is_empty(), "the file's own pixel isn't an approximation");
+    // Several points are read on the overview: said.
+    let mark = s.notice_mark();
+    let several = s.run("raster.spectral", &json!({"layer": "Scene", "points": [[lon, lat]]})).unwrap();
+    assert_eq!(several["profiles"][0]["values"], json!([108.0, 118.0, 128.0]));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(
+        said,
+        ["scene.tif: values read from the overview held (512 × 512 of the file's 2048 × 2048 pixels), not the file's own pixels"]
+    );
+    // Its histogram: every band, 256 bins, the overview's, and said.
+    let mark = s.notice_mark();
+    let h = s.run("raster.histogram", &json!({"layer": "Scene"})).unwrap();
+    assert_eq!((h["bins"].as_u64(), h["bands"].as_array().map(Vec::len), &h["overviewOf"]), (Some(256), Some(3), &json!([2048, 2048])));
+    let counts: u64 = h["bands"][0]["counts"].as_array().unwrap().iter().filter_map(Value::as_u64).sum();
+    assert_eq!(counts, h["bands"][0]["validPixels"].as_u64().unwrap());
+    assert_eq!(s.notices_since(mark).len(), 1);
+    // One band asked for; one past the last refused.
+    let b2 = s.run("raster.histogram", &json!({"layer": "Scene", "band": 2})).unwrap();
+    assert_eq!((b2["bands"].as_array().map(Vec::len), &b2["bands"][0]["band"]), (Some(1), &json!(2)));
+    assert!(s.run("raster.histogram", &json!({"layer": "Scene", "band": 4})).unwrap_err().contains("bands 1–3"));
+}
+
+/// A raster held whole: its histogram says nothing more, and a point is its own pixel.
+#[test]
+fn a_whole_rasters_histogram_and_point_say_nothing_more() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    let mark = s.notice_mark();
+    let h = s.run("raster.histogram", &json!({"layer": dem})).unwrap();
+    assert_eq!(h["overviewOf"], Value::Null);
+    let v = s.run("raster.spectral", &json!({"layer": dem, "lon": 10.0205, "lat": 45.0195})).unwrap();
+    assert_eq!(v["fullResolution"], json!(true), "{v}");
+    assert!(s.notices_since(mark).is_empty());
+}
+
 #[test]
 fn area_display_expressions_survive_refused_geometry_edits() {
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType};

@@ -63,7 +63,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"before": raster, "after": raster, "band"?: 1-based, "method"?: "difference"|"ratio"|"percent", "name"?, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.spectral", "Spectral Analysis", "Imagery › Image Analysis", spectral).inputs(spectral_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer": raster, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer (the mean of its selected or first polygon's pixels)}"#),
+            .params(r#"{"layer": raster, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer (the mean of its selected or first polygon's pixels)} (one point on a cloud-optimised GeoTIFF read in place is its full-resolution pixel: "pending": true gives the overview's value while its tile is fetched, so ask again; "fullResolution": false with "overviewOf": [width, height] when values are an overview's)"#),
         C::new("raster.classify", "Classification Wizard", "Imagery › Image Classification", |s, p| {
             super::workflows::made_or_ran(s, p, "raster.classify")
         }).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -1028,6 +1028,11 @@ fn spectral_read(s: &mut Session, p: &Value, r: &Arc<Raster>, zone: Option<&str>
         }
         Ok(v)
     };
+    // Several points and a zone are read on the pixels held: an overview's are said to be.
+    let several = p.get("points").is_some_and(|v| !v.is_null()) || zone.is_some();
+    if let Some(full) = r.overview.filter(|_| several) {
+        s.notify(overview_notice(r, full), false);
+    }
     if let Some(points) = p.get("points").filter(|v| !v.is_null() && zone.is_none()) {
         let profiles = spectral_points(s, r, points)?;
         return answer(json!({"bands": names, "profiles": profiles}));
@@ -1042,7 +1047,68 @@ fn spectral_read(s: &mut Session, p: &Value, r: &Arc<Raster>, zone: Option<&str>
     let c = Coord::new(f(p, "lon").ok_or("give lon and lat, points or a zone")?, f(p, "lat").ok_or("lat is required")?);
     let (col, row) = r.pixel_at(c).ok_or("the point is outside the raster")?;
     let vals: Vec<Option<f32>> = all.iter().map(|b| r.value(*b, col, row)).collect();
-    answer(json!({"bands": names, "values": vals, "pixel": [col, row]}))
+    let Some(full) = r.overview else {
+        return answer(json!({"bands": names, "values": vals, "pixel": [col, row], "fullResolution": true}));
+    };
+    let address = raster_name(p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.as_ref()).filter(|l| l.in_place);
+    let address = address.and_then(|l| l.path.clone());
+    match (address, r.full_pixel_at(c)) {
+        (Some(url), Some(at)) => match full_resolution_pixel(&url, r, at) {
+            FullPixel::Read(values) => answer(json!({"bands": names, "values": values, "pixel": [at.0, at.1], "fullResolution": true})),
+            // The overview's value stands in, said by `pending`: asked again, the pixel is read
+            // once its tile has landed.
+            FullPixel::Pending => answer(json!({
+                "bands": names, "values": vals, "pixel": [col, row], "overviewOf": [full.0, full.1],
+                "fullResolution": false, "pending": true,
+            })),
+            FullPixel::Failed(e) => {
+                s.notify(format!("{}: the full-resolution pixel couldn't be read ({e}): its overview's value is given", r.name), false);
+                answer(
+                    json!({"bands": names, "values": vals, "pixel": [col, row], "overviewOf": [full.0, full.1], "fullResolution": false}),
+                )
+            }
+        },
+        _ => {
+            s.notify(overview_notice(r, full), false);
+            answer(json!({"bands": names, "values": vals, "pixel": [col, row], "overviewOf": [full.0, full.1], "fullResolution": false}))
+        }
+    }
+}
+
+/// What a raster read from an overview says of values read on it.
+fn overview_notice(r: &Raster, full: (u32, u32)) -> String {
+    format!(
+        "{}: values read from the overview held ({} × {} of the file's {} × {} pixels), not the file's own pixels",
+        r.name, r.width, r.height, full.0, full.1
+    )
+}
+
+/// A cloud-optimised GeoTIFF's full-resolution pixel, as far as its tiles have arrived.
+enum FullPixel {
+    /// Every band's value at it (`None` for no data).
+    Read(Vec<Option<f32>>),
+    /// Its tile is on its way: asked again, it is read.
+    Pending,
+    /// It couldn't be read, and why.
+    Failed(String),
+}
+
+/// Every band of the cloud-optimised GeoTIFF at `url` (whose overview `r` is) at its pixel `at` of
+/// the full-resolution level, without waiting: the tile is fetched when it isn't kept.
+fn full_resolution_pixel(url: &str, r: &Raster, at: (i64, i64)) -> FullPixel {
+    let (Ok(c), Ok(row)) = (u32::try_from(at.0), u32::try_from(at.1)) else { return FullPixel::Failed("outside the file".into()) };
+    let bands: Vec<usize> = (0..r.band_count()).collect();
+    let cols = (c, c.saturating_add(1));
+    let rows = (row, row.saturating_add(1));
+    match crate::render::rustgis_tiles::cog::raster::window(url, 0, cols, rows, &bands, r.color.clone()) {
+        Ok(w) if w.pending => FullPixel::Pending,
+        Ok(w) if w.failed => FullPixel::Failed("its tile couldn't be read".into()),
+        Ok(w) => match w.raster {
+            Some(px) => FullPixel::Read(bands.iter().map(|b| px.value(*b, 0, 0)).collect()),
+            None => FullPixel::Pending,
+        },
+        Err(e) => FullPixel::Failed(e),
+    }
 }
 
 /// The polygon a spectral zone names: the polygon layer `z`'s selected feature, or its first.

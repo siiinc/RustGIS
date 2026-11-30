@@ -1843,23 +1843,50 @@ The Imagery tab's groups open their tools in the Workflows pane. The tab belongs
   it holds: each point's residual in pixels and map units, the RMSE, and each point's error when
   it is left out of the fit. With `compare` it fits them all and recommends the simplest whose
   leave-one-out error is close to the best.
-- **Spectral Analysis** (`raster.spectral`) charts a multiband raster's spectral profile: every
-  band's value at points on the map, to compare the signatures of water, vegetation, soil or roofs
-  before drawing training samples for a classification. Pick the raster, turn on **Pick Points** and
-  click: each click adds a point until you turn it off. Identify's pop-up on a pixel of two bands or
-  more has a **Spectral Profile** button that adds that pixel. Up to six points are compared, a line
-  each, in the colour of a numbered marker on the map. The x axis is the bands' wavelengths in
-  nanometres when the file gives one for every band (see [Rasters](data.md#rasters)), drawn in
-  wavelength order, and their numbers otherwise. Hovering the chart shows a band's name, wavelength
-  and each point's value; **×** takes a point off, **Clear** all of them, and **Export CSV…**
-  (desktop) writes a row per band (its number, name and wavelength) and a column per point. From
-  scripts, `{"layer": "scene", "points": [[-43.95, -19.92], [-43.96, -19.93]]}` gives one profile
-  per point (up to 1,000; a point off the raster keeps its place with null values, and is said),
-  `{"lon", "lat"}` one pixel and `{"zone": "polygons"}` the mean in the selected or first polygon
-  (on the desktop, a script's zone is worked out in the background with the script, up to the
-  first line that stops it, as said under **Script**; one after it holds the window);
-  every answer has the band names and, when the file gives any, `"wavelengths"` in nanometres.
-  After GeoLibre's spectral profile.
+- **Spectral Analysis** (`raster.spectral`) compares rasters at points on the map: every band's
+  value there, to compare the signatures of water, vegetation, soil or roofs before drawing
+  training samples for a classification, or the same place in several images. Tick the rasters
+  under **Rasters compared** (up to six), turn on **Pick Points** and click: each click adds a
+  point, read on every raster ticked, until you turn it off. Identify's pop-up on a pixel of two
+  bands or more has a **Spectral Profile** button that adds that pixel and its raster. Up to six
+  points are kept, each with a numbered marker on the map; clicking one in the list shows it.
+  - The **table** lists the shown point as an identify tool does: under each raster, its pixel and
+    a row per band with its wavelength and value. A raster ticked later is read at the points
+    already picked.
+  - The **chart** has a line per point with one raster, and a line per raster through the shown
+    point with several. Its x axis is the bands' wavelengths in nanometres when every raster gives
+    one for every band (see [Rasters](data.md#rasters)), drawn in wavelength order, and their
+    numbers otherwise. Hovering shows each line's band and value.
+  - **Histograms** draws the histograms of the bands you tick beside each raster (**All bands**,
+    **None**, or any of them; the first band to start with) over one another, each as its share
+    of its own pixels, so rasters of other sizes compare. With one raster each band has a colour
+    of its own (its wavelength's when the file gives one for every band); with several each raster
+    has the colour and its bands differ by their dashes. A legend names the lines.
+    **Leave out the outer 0.5% at each end** keeps fill values and saturated pixels from squeezing
+    the rest into a corner.
+  - **Scale each raster to 0–1** divides each raster's values by a maximum of its own, so images
+    stored in other ranges compare: reflectance kept as 0–1, as 0–10,000, or as 11, 12, 14 or
+    16-bit counts. The maximum starts from the pixel type (255 for bytes, 2¹⁶ for unsigned 16-bit,
+    1 for floats); choose another from the list or type one. The table then shows both values,
+    and the chart and histograms the scaled ones.
+  - A cloud-optimised GeoTIFF read in place is read at its **full resolution**: the pixel's tile is
+    fetched, and the table says *reading the file's pixel…* with the overview's value marked **≈**
+    until it lands. A large local file opened from an overview is read on that overview, marked
+    **≈** and said. Histograms of either are counted on the overview, and say so.
+  - **×** takes a point off, **Clear** all of them, and **Export CSV…** (desktop) writes a row per
+    raster's band (the raster, the band's number, name and wavelength, and when scaling what it is
+    divided by) and a column per point; a value read from an overview is written with a `~`.
+
+  From scripts, `{"layer": "scene", "points": [[-43.95, -19.92], [-43.96, -19.93]]}` gives one
+  profile per point (up to 1,000; a point off the raster keeps its place with null values, and is
+  said), `{"lon", "lat"}` one pixel and `{"zone": "polygons"}` the mean in the selected or first
+  polygon (on the desktop, a script's zone is worked out in the background with the script, up to
+  the first line that stops it, as said under **Script**; one after it holds the window); every
+  answer has the band names and, when the file gives any, `"wavelengths"` in nanometres. One pixel
+  of a cloud-optimised GeoTIFF read in place answers `"pending": true` with the overview's value
+  while its tile is fetched: ask again for the file's own pixel (`"fullResolution": true`).
+  `raster.histogram` (`{"layer", "band"?}`) gives each band's counts in 256 bins between its
+  `"min"` and `"max"`. After GeoLibre's spectral profile.
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
   EVI), **Process** (clip to the view, to a box, or to a polygon layer's selected or all polygons,
   with the cells outside them no-data; resample) and the **Pixel Editor** (set the pixels inside a

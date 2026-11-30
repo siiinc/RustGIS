@@ -87,6 +87,8 @@ pub fn commands() -> Vec<C> {
             r#"{"fromLayer"?: bool (the active or named layer's colour ramp stretch; the settings apply to every raster added later that would be a grey stretch, opened files and analysis results alike), "layer"?, "ramp"?, "invert"?: bool, "stretch"?: "none"|"minMax"|"percentClip"|"standardDeviation"|"histogramEqualize", "low"?, "high"?: %, "n"?: deviations, "resampling"?: "nearest"|"bilinear", "reset"?: bool (back to the black-to-white grey stretch)}"#,
         ),
         C::new("raster.info", "Raster Information", "Data › Information", info).view().when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#),
+        C::new("raster.histogram", "Raster Histogram", "Data › Information", histogram).view().when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE)
+            .params(r#"{"layer"?, "band"?: 1-based (default every band)} (each band's valid pixels counted in "bins" equal bins from its "min" to its "max", as "counts"; on a raster held as an overview, "overviewOf": [width, height] and the counts are the overview's)"#),
         C::new("share.exportRaster", "Export Raster", "Data › Information", |s, p| super::exports::write_here(s, p, "share.exportRaster")).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"layer"?, "path": "*.tif", "band"?: 1.. (rasters that aren't colour ones; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
         ),
@@ -1103,6 +1105,38 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         "renderer": rl.style.renderer.label(),
         "stretch": rl.style.stretch.label(),
         "mask": (!rl.style.mask.is_empty()).then(|| rl.style.mask.label()),
+    }))
+}
+
+/// Each band's histogram (or `band`'s): its valid pixels counted in equal bins from its minimum to
+/// its maximum. A raster held as an overview is counted on that, and says so.
+fn histogram(s: &mut Session, p: &Value) -> CmdResult {
+    let (_, r) = get(s, p)?;
+    let only = band(p, "band", &r)?;
+    let bands: Vec<Value> = r
+        .bands
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|b| b == *i))
+        .map(|(i, b)| {
+            json!({
+                "band": i + 1, "name": b.name, "wavelength": b.wavelength,
+                "min": b.stats.min, "max": b.stats.max, "validPixels": b.stats.count, "counts": b.stats.histogram,
+            })
+        })
+        .collect();
+    if let Some((w, h)) = r.overview {
+        s.notify(
+            format!("{}: histograms counted on the overview held ({} × {} of the file's {w} × {h} pixels)", r.name, r.width, r.height),
+            false,
+        );
+    }
+    Ok(json!({
+        "name": r.name,
+        "bins": raster::HISTOGRAM_BINS,
+        "overviewOf": r.overview.map(|(w, h)| json!([w, h])),
+        "dataType": r.data_type,
+        "bands": bands,
     }))
 }
 

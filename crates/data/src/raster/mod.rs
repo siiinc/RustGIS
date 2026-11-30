@@ -1208,6 +1208,25 @@ impl Raster {
         );
     }
 
+    /// The file's own pixel under a longitude/latitude point: [`Raster::pixel_at`]'s when the
+    /// pixels are the file's, else the full-resolution one the overview's (or every `step`-th
+    /// pixel's) place falls in.
+    pub fn full_pixel_at(&self, lonlat: Coord) -> Option<(i64, i64)> {
+        let Some((fw, fh)) = self.overview else { return self.pixel_at(lonlat) };
+        let (c, r) = self.transform.to_pixel(self.transformer.from_lonlat(lonlat)?);
+        let c = self.wrap_col(c);
+        if !(c >= 0.0 && r >= 0.0 && c < f64::from(self.width) && r < f64::from(self.height)) {
+            return None;
+        }
+        let (kx, ky) = if self.step > 1 {
+            (f64::from(self.step), f64::from(self.step))
+        } else {
+            (f64::from(fw) / f64::from(self.width.max(1)), f64::from(fh) / f64::from(self.height.max(1)))
+        };
+        let (fc, fr) = ((c * kx).floor().min(f64::from(fw) - 1.0), (r * ky).floor().min(f64::from(fh) - 1.0));
+        (fc >= 0.0 && fr >= 0.0).then_some((fc as i64, fr as i64))
+    }
+
     /// A column off a geographic grid moved round by whole turns of 360° onto it, when that
     /// lands on it: a grid stored from 0 to 360° has the place at -100° at its 260° column.
     /// Any other column is returned as it is.
@@ -2322,6 +2341,27 @@ pub(crate) mod tests {
         let s = &ov.bands[0].stats;
         assert_eq!((s.min, s.max, s.mean, s.std_dev, s.count), (-50.0, 900.0, 300.0, 40.0, 11));
         assert_eq!(s.histogram.iter().sum::<u64>(), 11);
+    }
+
+    /// The file's own pixel under a point: the overview's place scaled to the full size, or the
+    /// `step`-th pixel's; the pixel itself when the raster is the file's.
+    #[test]
+    fn full_pixel_at_scales_an_overviews_place_to_the_file() {
+        let at = Coord::new(10.2625, 49.8875);
+        let r = small();
+        assert_eq!(r.full_pixel_at(at), r.pixel_at(at));
+        assert_eq!(r.full_pixel_at(at), Some((0, 0)));
+        let mut ov = small();
+        ov.overview = Some((400, 300));
+        // Column 0.525 and row 0.225 of 4 × 3, so 52 and 22 of 400 × 300.
+        assert_eq!(ov.full_pixel_at(at), Some((52, 22)));
+        // The far corner stays inside the file.
+        assert_eq!(ov.full_pixel_at(Coord::new(11.9999999, 48.5000001)), Some((399, 299)));
+        assert_eq!(ov.full_pixel_at(Coord::new(9.0, 49.0)), None);
+        let mut stepped = small();
+        stepped.overview = Some((16, 12));
+        stepped.step = 4;
+        assert_eq!(stepped.full_pixel_at(at), Some((2, 0)));
     }
 
     /// A Maxar image's `.IMD`: 0 becomes no data when the file gives none (its statistics counted
