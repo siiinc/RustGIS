@@ -23,7 +23,8 @@ use crate::RustGisApp;
 pub struct State {
     /// The service's id ([`vantor::SERVICES`]).
     pub service: &'static str,
-    /// The service's address, where it isn't the service's own (another deployment).
+    /// The service's address as its box holds it: the service's own until edited (for another
+    /// deployment, say), and the service's own again when emptied.
     pub address: String,
     pub script: String,
     pub function: String,
@@ -47,7 +48,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             service: vantor::TRANSFORM.id,
-            address: String::new(),
+            address: vantor::TRANSFORM.address.to_string(),
             script: String::new(),
             function: String::new(),
             // The map's own coordinate system, so the image needs no reprojection to be drawn.
@@ -146,7 +147,7 @@ fn service_rows(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 if ui.selectable_label(st.service == s.id, s.label).clicked() && st.service != s.id {
                     // Another service: its own address and login, and nothing typed for the last.
                     st.service = s.id;
-                    st.address.clear();
+                    st.address = s.address.to_string();
                     st.secret.clear();
                     (st.error, st.warning) = (None, None);
                 }
@@ -155,7 +156,9 @@ fn service_rows(app: &mut RustGisApp, ui: &mut egui::Ui) {
         ui.end_row();
         let label = ui.label(tl!("Address"));
         ui.add(egui::TextEdit::singleline(&mut st.address).hint_text(hint).desired_width(field))
-            .on_hover_text(tl!("The service's own address unless another is given, such as a test deployment's."))
+            .on_hover_text(tl!(
+                "The service's own address: edit it for another, such as a test deployment's. Emptied, the service's own is used."
+            ))
             .labelled_by(label.id);
         ui.end_row();
     });
@@ -407,7 +410,11 @@ mod tests {
     /// whose head (lower-cased) holds `credential`, and 401 for any other. Logs each request's
     /// first line and whether it carried the credential.
     fn serve(credential: &'static str) -> (String, Arc<Mutex<Vec<(String, bool)>>>) {
-        let body = rustgis_engine::data::raster::cog::example(512, 256);
+        serve_image(credential, rustgis_engine::data::raster::cog::example(512, 256))
+    }
+
+    /// [`serve`], with the GeoTIFF it serves.
+    fn serve_image(credential: &'static str, body: Vec<u8>) -> (String, Arc<Mutex<Vec<(String, bool)>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -541,6 +548,44 @@ mod tests {
         assert!(!asked.is_empty() && asked.iter().all(|(_, carried)| *carried), "every request carries the key: {asked:?}");
     }
 
+    /// The address in the box is the deployment asked: the same image asked of two deployments
+    /// is read from each, with each one's own login, and the two layers hold what each served.
+    #[test]
+    fn the_same_image_at_two_addresses_is_read_from_each() {
+        use rustgis_engine::data::raster::cog::example;
+        // Two deployments serving images of other sizes at the same path, each with its token.
+        let (live, live_log) = serve_image("authorization: bearer live.token\r\n", example(512, 256));
+        let (dev, dev_log) = serve_image("authorization: bearer dev.token\r\n", example(1024, 256));
+        let mut h = harness();
+        h.step();
+        let mut widths = Vec::new();
+        for (base, token, name) in [(&live, "live.token", "Live"), (&dev, "dev.token", "Dev")] {
+            let st = &mut h.state_mut().ui.vantor;
+            st.address = format!("{base}/v1/ipe/");
+            (st.secret, st.insecure) = (token.into(), true);
+            st.values.insert("collect_identifier".into(), "X1".into());
+            st.name = name.into();
+            log_in(h.state_mut());
+            assert!(h.state().ui.vantor.error.is_none(), "{name}: {:?}", h.state().ui.vantor.error);
+            add(h.state_mut()).unwrap();
+            let url = added(&mut h, name);
+            assert!(
+                rustgis_engine::data::login_address::inner(&url).starts_with(&format!("{base}/v1/ipe/")),
+                "{name} is asked at its own address: {url}"
+            );
+            let raster = h.state().session.map().layers.iter().find(|l| l.name == name).and_then(|l| l.raster.as_ref()?.data.clone());
+            widths.push(raster.map(|r| r.overview.map_or(r.width, |(w, _)| w)));
+        }
+        assert_eq!(widths, [Some(512), Some(1024)], "each layer holds what its own deployment served");
+        for (log, name) in [(&live_log, "live"), (&dev_log, "dev")] {
+            let asked = log.lock().unwrap().clone();
+            assert!(
+                !asked.is_empty() && asked.iter().all(|(_, carried)| *carried),
+                "{name}: every request carries its own token: {asked:?}"
+            );
+        }
+    }
+
     /// A function's parameters follow the script and function picked, and what another service
     /// doesn't offer falls back to its first.
     #[test]
@@ -552,6 +597,9 @@ mod tests {
         assert_eq!(picked(&st).map(|(s, f)| (s.name, f.name)), Some(("ortho", "pansharp_ortho")));
         assert_eq!(address(&st), vantor::TRANSFORM.address);
         // Raster Analytics has NDVI; the Transform API doesn't, and shows its first script.
+        // (The box holds the service's own address; emptied, the service's own is still used.)
+        assert_eq!(st.address, vantor::TRANSFORM.address, "the box holds the address, to edit");
+        st.address.clear();
         (st.service, st.script, st.function) = (vantor::RASTER_ANALYTICS.id, "ndvi-image".into(), "ndvi_dra".into());
         assert_eq!(picked(&st).map(|(s, f)| (s.name, f.name)), Some(("ndvi-image", "ndvi_dra")));
         assert_eq!(address(&st), vantor::RASTER_ANALYTICS.address);
